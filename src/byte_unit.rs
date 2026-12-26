@@ -97,11 +97,11 @@ macro_rules! rem_and_suffix {
                         (s_val, ByteUnit::$suffix, stringify!($suffix))
                     };
 
-                    break ($n / u_val, ($n % u_val) as f64 / u_val as f64, string, unit)
+                    break ($n / u_val, $n % u_val, string, unit)
                 }
             )+
 
-            break ($n, 0f64, stringify!($or_else), ByteUnit::$or_else)
+            break ($n, 0, stringify!($or_else), ByteUnit::$or_else)
         }
     };
 }
@@ -232,8 +232,9 @@ impl ByteUnit {
     ///   * `suffix` - the suffix of the minimal representation.
     ///   * `unit` - the `1`-unit of the minimal representation.
     ///
-    /// Succinctly, this is: `(whole, frac, suffix, unit)`. Observe that `(whole
-    /// + frac) * unit` reconstructs the original value.
+    /// Succinctly, `(whole, frac, suffix, unit)`. Observe that
+    /// `(whole + frac) * unit` reconstructs the original value up to the
+    /// precision of an `f64`.
     ///
     /// # Example
     ///
@@ -253,6 +254,11 @@ impl ByteUnit {
     /// assert_eq!(reconstructed as u64, value);
     /// ```
     pub fn repr(self) -> (u64, f64, &'static str, ByteUnit) {
+        let (whole, rem, suffix, unit) = self.parts();
+        (whole, rem as f64 / unit.as_u64() as f64, suffix, unit)
+    }
+
+    fn parts(self) -> (u64, u64, &'static str, ByteUnit) {
         rem_and_suffix! { self.as_u64() =>
             (EiB, EB), (TiB, TB), (GiB, GB), (MiB, MB), (KiB, kB) B
         }
@@ -410,6 +416,14 @@ impl<T: Into<ByteUnit> + Copy> ToByteUnit for T {}
 /// Display `self` as best as possible. For perfectly custom display output,
 /// consider using [`ByteUnit::repr()`].
 ///
+/// The fractional part, if any, is rounded to the specified precision, two
+/// decimal places by default. A width of `n` zero-pads the whole part to at
+/// least `n` digits.
+///
+/// Ties are rounded to even. For example, `1.125KiB` is displayed as
+/// `1.12KiB`, while `1.375KiB` is displayed as `1.38KiB`. With a precision of
+/// `0`, ties are rounded down, so `1.5KiB` is displayed as `1KiB`.
+///
 /// # Example
 ///
 /// ```rust
@@ -441,17 +455,58 @@ impl<T: Into<ByteUnit> + Copy> ToByteUnit for T {}
 /// ```
 impl core::fmt::Display for ByteUnit {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let (whole, rem, suffix, unit) = self.repr();
+        let (mut whole, mut rem, mut suffix, unit) = self.parts();
+        let unit = unit.as_u64();
         let width = f.width().unwrap_or(0);
-        if rem != 0f64 && f.precision().map(|p| p > 0).unwrap_or(true) {
-            let p = f.precision().unwrap_or(2);
-            let k = 10u64.saturating_pow(p as u32) as f64;
-            write!(f, "{:0width$}.{:0p$.0}{}", whole, rem * k, suffix,
-                p = p, width = width)
-        } else if rem > 0.5f64 {
-            ((whole.bytes() + 1) * unit).fmt(f)
-        } else {
-            write!(f, "{:0width$}{}", whole, suffix, width = width)
+        let p = f.precision().unwrap_or(2);
+
+        if p == 0 && rem > unit / 2 {
+            // Rounding up can change the unit, e.g. 977KiB becomes 1MB.
+            // If the rounded value overflows, keep the original unit (16EiB).
+            whole += 1;
+            if let Some(n) = whole.checked_mul(unit) {
+                let (w, _, s, _) = ByteUnit(n).parts();
+                whole = w;
+                suffix = s;
+            }
         }
+
+        if p == 0 || rem == 0 {
+            return write!(f, "{:0width$}{}", whole, suffix, width = width);
+        }
+
+        // Every unit divides 10^60, so at most 60 digits suffice. The
+        // remainder is less than 2^60, so multiplying by 10 always fits.
+        let mut buf = [b'0'; 60];
+        let len = p.min(buf.len());
+        let digits = &mut buf[..len];
+        for digit in digits.iter_mut() {
+            rem *= 10;
+            *digit += (rem / unit) as u8;
+            rem %= unit;
+            if rem == 0 { break; }
+        }
+
+        // Round to nearest, breaking ties towards the even digit.
+        let odd = matches!(digits.last(), Some(d) if d % 2 == 1);
+        if 2 * rem > unit || (2 * rem == unit && odd) {
+            increment(&mut whole, digits);
+        }
+
+        let frac = core::str::from_utf8(digits).map_err(|_| core::fmt::Error)?;
+        write!(f, "{:0width$}.{:0<p$}{}", whole, frac, suffix, width = width, p = p)
     }
+}
+
+fn increment(whole: &mut u64, digits: &mut [u8]) {
+    for digit in digits.iter_mut().rev() {
+        if *digit != b'9' {
+            *digit += 1;
+            return;
+        }
+
+        *digit = b'0';
+    }
+
+    *whole += 1;
 }
