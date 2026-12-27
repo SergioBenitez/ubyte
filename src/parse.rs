@@ -1,25 +1,5 @@
 use crate::ByteUnit;
-
-macro_rules! parse_suffix_fn {
-    ($($suffix:ident),*) => (
-        parse_suffix_fn!($($suffix, stringify!($suffix)),*);
-    );
-    ($($suffix:ident, $string:expr),*) => (
-        fn parse_suffix(string: &str) -> Option<ByteUnit> {
-            $(if string.eq_ignore_ascii_case($string) {
-                return Some(ByteUnit::$suffix);
-            })*
-
-            None
-        }
-    );
-}
-
-parse_suffix_fn!(B, kB, KiB, MB, MiB, GB, GiB, TB, TiB, PB, PiB, EB, EiB);
-
-fn is_suffix_char(c: char) -> bool {
-    "begikmpt ".contains(c.to_ascii_lowercase())
-}
+use crate::decimal::{self, Invalid};
 
 /// Parsing error, as returned by
 /// [`ByteUnit::from_str()`](struct.ByteUnit.html#impl-FromStr).
@@ -34,9 +14,10 @@ pub enum Error {
     FractionalByte,
     /// The parsed byte unit suffix is unknown.
     BadSuffix,
-    /// The whole part of the the number (`{whole}.{frac}`) was invalid.
+    /// Previous versions returned this error for an oversized whole part.
+    /// Such values now saturate at [`ByteUnit::max_value()`].
     BadWhole(core::num::ParseIntError),
-    /// The fractional part of the the number (`{whole}.{frac}`) was invalid.
+    /// The fractional part of the number (`{whole}.{frac}`) was invalid.
     BadFractional(core::num::ParseIntError),
 }
 
@@ -44,45 +25,19 @@ impl core::str::FromStr for ByteUnit {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.is_empty() { return Err(Error::Empty); }
-        let (mut dot, mut suffix) = (None, None);
-        for (i, c) in s.chars().enumerate() {
-            match c {
-                c if c.is_ascii_digit() && suffix.is_none() => continue,
-                '.' if dot.is_none() && suffix.is_none() => dot = Some(i),
-                c if is_suffix_char(c) && suffix.is_none() => suffix = Some(i),
-                c if is_suffix_char(c) => continue,
-                _ => Err(Error::Unexpected(i, c))?
-            }
-        }
+        from_parsed(decimal::parse(s))
+    }
+}
 
-        // We can't start with `.` or a suffix character.
-        if dot.map(|i| i == 0).unwrap_or(false) || suffix.map(|i| i == 0).unwrap_or(false) {
-            return Err(Error::Unexpected(0, s.as_bytes()[0] as char));
-        }
-
-        // Parse the suffix. A fractional doesn't make sense for bytes.
-        let suffix_str = suffix.map(|i| s[i..].trim_start()).unwrap_or("b");
-        let unit = parse_suffix(suffix_str).ok_or(Error::BadSuffix)?;
-        if unit == ByteUnit::B && dot.is_some() {
-            return Err(Error::FractionalByte);
-        }
-
-        let num_end = suffix.unwrap_or(s.len());
-        match dot {
-            Some(i) => {
-                let frac_str = &s[(i + 1)..num_end];
-                let whole: u64 = s[..i].parse().map_err(Error::BadWhole)?;
-                let frac: u32 = frac_str.parse().map_err(Error::BadFractional)?;
-                let frac_part = frac as f64 / 10u64.saturating_pow(frac_str.len() as u32) as f64;
-                let frac_unit = (frac_part * unit.as_u64() as f64) as u64;
-                Ok(whole * unit + frac_unit)
-            }
-            None => {
-                let whole: u64 = s[..num_end].parse().map_err(Error::BadWhole)?;
-                Ok(whole * unit)
-            }
-        }
+fn from_parsed(parsed: Result<u64, Invalid>) -> Result<ByteUnit, Error> {
+    match parsed {
+        Ok(n) => Ok(ByteUnit(n)),
+        Err(Invalid::Empty) => Err(Error::Empty),
+        Err(Invalid::Unexpected(i, c)) => Err(Error::Unexpected(i, c)),
+        Err(Invalid::FractionalByte) => Err(Error::FractionalByte),
+        Err(Invalid::BadSuffix) => Err(Error::BadSuffix),
+        // A decimal point with no following digits.
+        Err(Invalid::BadFractional) => "".parse().map(ByteUnit).map_err(Error::BadFractional),
     }
 }
 
@@ -126,8 +81,73 @@ mod parse_tests {
         assert_reject!["", "a", "amb", "1.2", ".", ".23KiB", "1.2.3mb", "1.23bcc"];
         assert_reject!["?mb", "1.2mb.", ".2mb", "99k", "99bk", "1 k b"];
         assert_reject!["1.2mkb", "1kb2", "1MB ", " 1MB"];
-        assert_reject!["287423890740938348498349344"];
         assert_reject!["1.kb", "1.", "1. ", "2. kb"];
+    }
+
+    #[test]
+    fn unexpected() {
+        use super::Error::Unexpected;
+        assert!(matches!("".parse::<ByteUnit>(), Err(super::Error::Empty)));
+        assert!(matches!("1.2Miβ".parse::<ByteUnit>(), Err(Unexpected(5, 'β'))));
+        assert!(matches!("1.2.3".parse::<ByteUnit>(), Err(Unexpected(3, '.'))));
+        assert!(matches!(" 1MB".parse::<ByteUnit>(), Err(Unexpected(1, '1'))));
+        assert!(matches!("123.45 MiB𝟙".parse::<ByteUnit>(), Err(Unexpected(10, '𝟙'))));
+    }
+
+    #[test]
+    fn limits() {
+        use core::num::IntErrorKind;
+        use super::Error::*;
+
+        assert_parses! {
+            "18446744073709551615" => ByteUnit::max_value(),
+            "18446744073709551616" => ByteUnit::max_value(),
+            "18446744073709551616B" => ByteUnit::max_value(),
+            "16EiB" => ByteUnit::max_value(),
+            "287423890740938348498349344" => ByteUnit::max_value(),
+            "18446744073709551616.1 kB" => ByteUnit::max_value(),
+            "00000000000000000000001    kIb" => ByteUnit::KiB,
+            "18446744073709551615 kB" => ByteUnit::max_value(),
+            "18.446744073709551614EB" => ByteUnit::max_value() - 1,
+            "18.446744073709551616EB" => ByteUnit::max_value(),
+        }
+
+        // An oversized number doesn't excuse a missing digit or a malformed suffix.
+        assert!(matches!("18446744073709551616.EB".parse::<ByteUnit>(),
+            Err(BadFractional(e)) if *e.kind() == IntErrorKind::Empty));
+        assert!(matches!("18446744073709551616.0B".parse::<ByteUnit>(), Err(FractionalByte)));
+        assert!(matches!("18446744073709551616   ".parse::<ByteUnit>(), Err(BadSuffix)));
+        assert!(matches!("18446744073709551616.β".parse::<ByteUnit>(), Err(Unexpected(21, 'β'))));
+        assert!(matches!("1.MB".parse::<ByteUnit>(),
+            Err(BadFractional(e)) if *e.kind() == IntErrorKind::Empty));
+    }
+
+    #[test]
+    fn reject_fractional_bytes() {
+        use super::Error::FractionalByte;
+
+        for input in ["0.9", "0.9B", "1.0 b"] {
+            assert!(matches!(ByteUnit::from_str(input), Err(FractionalByte)), "{}", input);
+        }
+    }
+
+    #[test]
+    fn fractional() {
+        assert_parses! {
+            "0.0009kB" => 0.bytes(),
+            "0.0015kB" => 1.bytes(),
+            "0.9KiB" => 921.bytes(),
+            "0.01EiB" => ByteUnit::EiB / 100,
+            "1.0021PB" => 1.petabytes() + 2100.gigabytes(),
+            "1.07EB" => 1.exabytes() + 70.petabytes(),
+            "1.5000000000PiB" => 1.pebibytes() + 512.tibibytes(),
+            "0.0000000000000000009EB" => 0.bytes(),
+            "0.00000000000000000090EB" => 0.bytes(),
+            "0.00000000000000000100EB" => 1.bytes(),
+            "0.00000000000000000099EB" => 0.bytes(),
+            "0.99999999999999999999KiB" => 1023.bytes(),
+            "18.5EB" => ByteUnit::max_value(),
+        }
     }
 
     #[test]

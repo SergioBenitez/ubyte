@@ -2,5 +2,7 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &str| {
-    let _: Result<ubyte::ByteUnit, _> = data.parse();
+    if let Ok(value) = data.parse::<ubyte::ByteUnit>() {
+        assert_eq!(format!("{:.60}", value).parse::<ubyte::ByteUnit>().unwrap(), value);
+    }
 });

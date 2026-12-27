@@ -62,7 +62,9 @@ impl<T: Into<ByteUnit>> Shl<T> for ByteUnit {
     fn shl(self, rhs: T) -> Self::Output {
         let wanted = rhs.into().0;
         let available = self.0.leading_zeros() as u64;
-        if wanted > available {
+        if self.0 == 0 {
+            self
+        } else if wanted > available {
             ByteUnit::max_value()
         } else {
             ByteUnit(self.0 << wanted)
@@ -73,7 +75,12 @@ impl<T: Into<ByteUnit>> Shl<T> for ByteUnit {
 impl<T: Into<ByteUnit>> Shr<T> for ByteUnit {
     type Output = Self;
     fn shr(self, rhs: T) -> Self::Output {
-        ByteUnit(self.0 >> rhs.into().0)
+        let wanted = rhs.into().0;
+        if wanted >= 64 {
+            ByteUnit(0)
+        } else {
+            ByteUnit(self.0 >> wanted)
+        }
     }
 }
 
@@ -176,6 +183,28 @@ mod tests {
         // These are suprising, but ~correct. Should we document?
         assert_eq!(ByteUnit::B + (-100i32), 1);
         assert_eq!(-100 + ByteUnit::B, 1);
+    }
+
+    #[test]
+    fn test_signed_conversion() {
+        let high = 1i128 << 63;
+        let max = u64::max_value() as i128;
+        assert_eq!((-high - 1).bytes().as_u64(), 0);
+        assert_eq!(high.bytes().as_u64(), 1u64 << 63);
+        assert_eq!((max - 1).bytes().as_u64(), u64::max_value() - 1);
+        assert_eq!((max + 1).bytes().as_u64(), u64::max_value());
+    }
+
+    #[test]
+    fn test_saturating_shifts() {
+        assert_eq!(1.bytes() << 63, 1u64 << 63);
+        assert_eq!(2.bytes() << 63, ByteUnit::max_value());
+        assert_eq!(ByteUnit::max_value() >> 63, 1);
+        for &n in &[64, 65, 1u64 << 32, u64::max_value()] {
+            assert_eq!(0.bytes() << n, 0);
+            assert_eq!(1.bytes() << n, ByteUnit::max_value());
+            assert_eq!(ByteUnit::max_value() >> n, 0);
+        }
     }
 
     #[test]

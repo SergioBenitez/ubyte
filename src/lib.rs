@@ -69,6 +69,7 @@
 
 mod arithmetic;
 mod byte_unit;
+mod decimal;
 mod parse;
 #[cfg(feature = "serde")]
 mod ser_de;

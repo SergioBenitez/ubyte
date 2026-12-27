@@ -52,3 +52,67 @@ fn petabyte_units() {
     assert_eq!(1023.tibibytes().to_string(), "1.12PB");
     assert_eq!(format!("{:.0}", 3.pebibytes() + 1), "3PiB");
 }
+
+#[test]
+fn exact_units() {
+    for &(n, suffix, unit) in &[
+        (42, "KiB", ByteUnit::KiB),
+        (21, "MiB", ByteUnit::MiB),
+        (14, "GiB", ByteUnit::GiB),
+        (11, "TiB", ByteUnit::TiB),
+        (8, "PiB", ByteUnit::PiB),
+        (7, "EiB", ByteUnit::EiB),
+    ] {
+        let value = unit * n;
+        assert_eq!(value.repr(), (n, 0.0, suffix, unit));
+        assert_eq!(value.to_string(), format!("{}{}", n, suffix));
+    }
+
+    // Prefer the decimal unit when both are exact.
+    assert_eq!(125.kibibytes().to_string(), "128kB");
+}
+
+#[test]
+fn rounded_values() {
+    // Compute the entire scaled number in one operation, including the
+    // whole part. Up to 19 places, even u64::MAX * 10^p fits in a u128.
+    for &value in &[
+        1015.bytes(), 1152.bytes(), 1408.bytes(), 32767.bytes(),
+        ByteUnit::PB + 1, ByteUnit::PiB - 1, ByteUnit::EiB + 1,
+        ByteUnit::max_value(),
+    ] {
+        let (_, _, suffix, unit) = value.repr();
+        let unit = unit.as_u128();
+        for p in 1..=19 {
+            let scale = 10u128.pow(p as u32);
+            let scaled = value.as_u128() * scale;
+            let (q, r) = (scaled / unit, scaled % unit);
+            let up = 2 * r > unit || (2 * r == unit && q % 2 == 1);
+            let rounded = q + up as u128;
+            let expected = format!("{}.{:0p$}{}", rounded / scale, rounded % scale, suffix, p = p);
+            let actual = format!("{:.*}", p, value);
+            assert_eq!(actual, expected);
+            assert_eq!(actual.parse::<ByteUnit>().unwrap(), (rounded * unit / scale).bytes());
+        }
+    }
+}
+
+#[test]
+fn round_trip() {
+    // Every unit divides 10^60. At 59 places even 1EiB + 1 loses a byte.
+    let x = ByteUnit::EiB + 1;
+    assert_eq!(format!("{:.59}", x).parse::<ByteUnit>().unwrap(), ByteUnit::EiB);
+
+    for &unit in &[
+        ByteUnit::B, ByteUnit::kB, ByteUnit::KiB, ByteUnit::MB, ByteUnit::MiB,
+        ByteUnit::GB, ByteUnit::GiB, ByteUnit::TB, ByteUnit::TiB,
+        ByteUnit::PB, ByteUnit::PiB, ByteUnit::EB, ByteUnit::EiB,
+    ] {
+        for n in 1..=1000 {
+            let x = unit * n;
+            for &value in &[x - 1, x, x + 1] {
+                assert_eq!(format!("{:.60}", value).parse::<ByteUnit>().unwrap(), value);
+            }
+        }
+    }
+}

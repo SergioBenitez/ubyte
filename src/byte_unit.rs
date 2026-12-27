@@ -16,12 +16,19 @@
 /// `ByteUnit`. The grammar accepted by the parser is:
 ///
 /// ```ebnf
-/// byte_unit := uint+ ('.' uint+)? WHITESPACE* suffix
+/// byte_unit := digits | digits ' '* 'B' | digits ('.' digits)? ' '* unit
 ///
-/// uint := '0'..'9'
-/// suffix := case insensitive SI byte unit suffix ('b' to 'eib')
-/// WHITESPACE := the ' ' character
+/// digits := ('0'..'9')+
+/// unit := ('k' | 'M' | 'G' | 'T' | 'P' | 'E') 'i'? 'B'
 /// ```
+///
+/// Units are case-insensitive. An integer without a unit denotes bytes.
+/// Only units larger than a byte allow a decimal point.
+///
+/// Parsing converts the quantity to bytes, rounds down to a whole byte,
+/// and caps the result at [`ByteUnit::max_value()`]. For example, `0.0015kB`
+/// is 1.5 bytes and parses as 1 byte. Both `16EiB` and `18446744073709551616B`
+/// parse as the maximum.
 ///
 /// ```rust
 /// use ubyte::{ByteUnit, ToByteUnit};
@@ -91,7 +98,9 @@ macro_rules! rem_and_suffix {
                 let s_val = ByteUnit::$suffix.as_u64();
 
                 if $n >= s_val {
-                    let (u_val, unit, string) = if $n % s_val >= i_val - s_val {
+                    let rem = $n % s_val;
+                    let binary = rem != 0 && ($n % i_val == 0 || rem >= i_val - s_val);
+                    let (u_val, unit, string) = if binary {
                         (i_val, ByteUnit::$isuffix, stringify!($isuffix))
                     } else {
                         (s_val, ByteUnit::$suffix, stringify!($suffix))
@@ -221,10 +230,10 @@ impl ByteUnit {
 
     /// Returns the components of the minimal unit representation of `self`.
     ///
-    /// The "minimal unit representation" is the representation that maximizes
-    /// the SI-unit while minimizing the whole part of the value. For example,
-    /// `1024.bytes()` is minimally represented by `1KiB`, while `1023.bytes()`
-    /// is minimally represented by `1.023kB`.
+    /// The largest applicable SI unit and its binary counterpart are considered.
+    /// An exact multiple is preferred, favoring the SI unit if both are exact.
+    /// For example, `1024.bytes()` is minimally represented by `1KiB`, while
+    /// `1023.bytes()` is minimally represented by `1.023kB`.
     ///
     /// The four components returned, in tuple-order, are:
     ///   * `whole` - the whole part of the minimal representation.
@@ -263,6 +272,23 @@ impl ByteUnit {
             (EiB, EB), (PiB, PB), (TiB, TB), (GiB, GB), (MiB, MB), (KiB, kB) B
         }
     }
+
+    // At zero precision ties round down. Rounding up can change the unit,
+    // e.g. 977KiB becomes 1MB. On overflow keep the original unit (16EiB).
+    fn rounded(self) -> (u64, &'static str) {
+        let (whole, rem, suffix, unit) = self.parts();
+        if rem <= unit.as_u64() / 2 {
+            return (whole, suffix);
+        }
+
+        match (whole + 1).checked_mul(unit.as_u64()) {
+            Some(n) => {
+                let (w, _, s, _) = ByteUnit(n).parts();
+                (w, s)
+            }
+            None => (whole + 1, suffix),
+        }
+    }
 }
 
 impl From<ByteUnit> for u64 {
@@ -279,72 +305,20 @@ impl From<ByteUnit> for u128 {
     }
 }
 
-macro_rules! impl_from_int_unknown {
-    ($T:ty) => (
+macro_rules! impl_from_int {
+    ($($T:ty),*) => ($(
         impl From<$T> for ByteUnit {
             #[inline(always)]
             fn from(value: $T) -> Self {
-                if core::mem::size_of::<$T>() <= core::mem::size_of::<i64>() {
-                    ByteUnit::from(value as i64)
-                } else if value <= i64::max_value() as $T {
-                    ByteUnit::from(value as i64)
-                } else {
-                    ByteUnit::max_value()
-                }
+                let n = core::cmp::max(value, 0) as u128;
+                ByteUnit(core::cmp::min(n, u64::max_value() as u128) as u64)
             }
         }
-    )
+    )*)
 }
 
-macro_rules! impl_from_uint_unknown {
-    ($T:ty) => (
-        impl From<$T> for ByteUnit {
-            #[inline(always)]
-            fn from(value: $T) -> Self {
-                if core::mem::size_of::<$T>() <= core::mem::size_of::<u64>() {
-                    ByteUnit(value as u64)
-                } else if value <= u64::max_value() as $T {
-                    ByteUnit(value as u64)
-                } else {
-                    ByteUnit::max_value()
-                }
-            }
-        }
-    )
-}
-
-macro_rules! impl_from_unsigned {
-    ($T:ty) => (
-        impl From<$T> for ByteUnit {
-            #[inline(always)] fn from(v: $T) -> Self { ByteUnit(v as u64) }
-        }
-    )
-}
-
-macro_rules! impl_from_signed {
-    ($T:ty) => (
-        impl From<$T> for ByteUnit {
-            #[inline(always)] fn from(v: $T) -> Self {
-                ByteUnit(core::cmp::max(v, 0) as u64)
-            }
-        }
-    )
-}
-
-impl_from_unsigned!(u8);
-impl_from_unsigned!(u16);
-impl_from_unsigned!(u32);
-impl_from_unsigned!(u64);
-
-impl_from_signed!(i8);
-impl_from_signed!(i16);
-impl_from_signed!(i32);
-impl_from_signed!(i64);
-
-impl_from_uint_unknown!(usize);
-impl_from_uint_unknown!(u128);
-impl_from_int_unknown!(isize);
-impl_from_int_unknown!(i128);
+impl_from_int!(u8, u16, u32, u64, u128, usize);
+impl_from_int!(i8, i16, i32, i64, i128, isize);
 
 macro_rules! helper_fn {
     ($kindstr:expr, $name:ident = $kind:ident) => (
@@ -455,23 +429,15 @@ impl<T: Into<ByteUnit> + Copy> ToByteUnit for T {}
 /// ```
 impl core::fmt::Display for ByteUnit {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let (mut whole, mut rem, mut suffix, unit) = self.parts();
-        let unit = unit.as_u64();
         let width = f.width().unwrap_or(0);
         let p = f.precision().unwrap_or(2);
-
-        if p == 0 && rem > unit / 2 {
-            // Rounding up can change the unit, e.g. 977KiB becomes 1MB.
-            // If the rounded value overflows, keep the original unit (16EiB).
-            whole += 1;
-            if let Some(n) = whole.checked_mul(unit) {
-                let (w, _, s, _) = ByteUnit(n).parts();
-                whole = w;
-                suffix = s;
-            }
+        if p == 0 {
+            let (whole, suffix) = self.rounded();
+            return write!(f, "{:0width$}{}", whole, suffix, width = width);
         }
 
-        if p == 0 || rem == 0 {
+        let (mut whole, rem, suffix, unit) = self.parts();
+        if rem == 0 {
             return write!(f, "{:0width$}{}", whole, suffix, width = width);
         }
 
@@ -480,33 +446,11 @@ impl core::fmt::Display for ByteUnit {
         let mut buf = [b'0'; 60];
         let len = p.min(buf.len());
         let digits = &mut buf[..len];
-        for digit in digits.iter_mut() {
-            rem *= 10;
-            *digit += (rem / unit) as u8;
-            rem %= unit;
-            if rem == 0 { break; }
-        }
-
-        // Round to nearest, breaking ties towards the even digit.
-        let odd = matches!(digits.last(), Some(d) if d % 2 == 1);
-        if 2 * rem > unit || (2 * rem == unit && odd) {
-            increment(&mut whole, digits);
+        if crate::decimal::write_fraction(rem, unit.as_u64(), digits) {
+            whole += 1;
         }
 
         let frac = core::str::from_utf8(digits).map_err(|_| core::fmt::Error)?;
         write!(f, "{:0width$}.{:0<p$}{}", whole, frac, suffix, width = width, p = p)
     }
-}
-
-fn increment(whole: &mut u64, digits: &mut [u8]) {
-    for digit in digits.iter_mut().rev() {
-        if *digit != b'9' {
-            *digit += 1;
-            return;
-        }
-
-        *digit = b'0';
-    }
-
-    *whole += 1;
 }
