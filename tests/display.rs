@@ -43,3 +43,12 @@ fn precision() {
         "1.0000000000000000008673617379884035472059622406959533691406250EiB"
     );
 }
+
+#[test]
+fn petabyte_units() {
+    assert_eq!(1.pebibytes().to_string(), "1PiB");
+    assert_eq!(1.petabytes().to_string(), "1PB");
+    assert_eq!((2.pebibytes() + 512.tibibytes()).to_string(), "2.50PiB");
+    assert_eq!(1023.tibibytes().to_string(), "1.12PB");
+    assert_eq!(format!("{:.0}", 3.pebibytes() + 1), "3PiB");
+}

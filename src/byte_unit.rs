@@ -260,7 +260,7 @@ impl ByteUnit {
 
     fn parts(self) -> (u64, u64, &'static str, ByteUnit) {
         rem_and_suffix! { self.as_u64() =>
-            (EiB, EB), (TiB, TB), (GiB, GB), (MiB, MB), (KiB, kB) B
+            (EiB, EB), (PiB, PB), (TiB, TB), (GiB, GB), (MiB, MB), (KiB, kB) B
         }
     }
 }
