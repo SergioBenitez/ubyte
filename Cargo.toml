@@ -12,6 +12,7 @@ readme = "README.md"
 keywords = ["byte", "human", "units", "conversion", "integer"]
 license = "MIT OR Apache-2.0"
 categories = ["value-formatting", "encoding", "no-std"]
+exclude = ["/.github", "/proofs"]
 
 [features]
 default = []

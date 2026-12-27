@@ -1,0 +1,42 @@
+name: Verify
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+env:
+  KANI_VERSION: 0.69.0
+  VERUS_VERSION: 0.2026.12.20.7c69201
+  VERUS_TOOLCHAIN: 1.100.1
+  VERUS_SHA256: eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout Sources
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          cargo kani setup
+
+      - name: Install Verus
+        working-directory: ${{ runner.temp }}
+        run: |
+          rustup toolchain install "$VERUS_TOOLCHAIN" --profile minimal
+
+          release="https://github.com/verus-lang/verus/releases/download/release/$VERUS_VERSION"
+          curl -fsSL --retry 3 -o verus.zip "$release/verus-$VERUS_VERSION-x86-linux.zip"
+          echo "$VERUS_SHA256  verus.zip" | sha256sum -c -
+          unzip -q verus.zip
+          echo "$RUNNER_TEMP/verus-x86-linux" >> "$GITHUB_PATH"
+
+      - name: Run Tests and Proofs
+        run: ./proofs/verify

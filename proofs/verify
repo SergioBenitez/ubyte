@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Run the Rust tests and verify the parser and formatter."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+
+
+def annotate():
+    # Verus checks parse() for every input and Kani checks from_parsed()
+    # for every result. FromStr must simply compose the two.
+    impl = """impl core::str::FromStr for ByteUnit {
+        type Err = Error;
+        fn from_str(s: &str) -> Result<Self, Self::Err> {
+            from_parsed(decimal::parse(s))
+        }
+    }"""
+    parser = ' '.join((root / 'src/parse.rs').read_text().split())
+    if parser.count('fn from_str') != 1 or ' '.join(impl.split()) not in parser:
+        sys.exit("ByteUnit::from_str changed. Check the composition of the two proofs.")
+
+    # Insert proof code at unique source lines. Never replace executable Rust.
+    source = (root / 'src/decimal.rs').read_text().splitlines()
+    preamble, *insertions = (root / 'proofs/decimal.rs').read_text().split('// before: ')
+    for insertion in insertions:
+        line, annotations = insertion.rstrip().split('\n', 1)
+        matches = [i for i, code in enumerate(source) if code.strip() == line]
+        if len(matches) != 1:
+            sys.exit(f"Expected one match for {line!r}, got {len(matches)}")
+        source.insert(matches[0], annotations)
+
+    spec = (root / 'proofs/spec.rs').read_text()
+    return preamble + '\n'.join(source) + '\n' + spec
+
+
+def run(*args, **kwargs):
+    print('+', *args, flush=True)
+    subprocess.run(args, cwd=root, check=True, **kwargs)
+
+
+with tempfile.TemporaryDirectory() as directory:
+    tmp = Path(directory)
+    source = tmp / 'annotated.rs'
+    source.write_text(annotate())
+    run('cargo', 'test')
+    run('cargo', 'test', '--all-features')
+    run('cargo', 'build', '--target-dir', tmp)
+    run('rustdoc', '--test', '--edition=2018', 'README.md',
+        '--extern', f'ubyte={tmp}/debug/libubyte.rlib')
+    run('verus', '--no-cheating', '--crate-type', 'lib', '--edition=2018',
+        '--rlimit', '180', source)
+    run('kani', 'proofs/check.rs', '--target-dir', tmp, '-j', '3',
+        '--output-format', 'terse', env=dict(os.environ, RUSTFLAGS='--edition=2018'))
