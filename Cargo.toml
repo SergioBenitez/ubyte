@@ -1,6 +1,6 @@
 [package]
 name = "ubyte"
-version = "0.10.5"
+version = "0.10.6"
 authors = ["Sergio Benitez <sb@sergio.bz>"]
 edition = "2018"
 description = """
